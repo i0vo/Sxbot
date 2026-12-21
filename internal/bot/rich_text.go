@@ -232,6 +232,12 @@ func richEntityTags(entity richEntity, value string) (string, string) {
 		return `<a href="tg://user?id=` + strconv.FormatInt(int64(entity.User.ID), 10) + `">`, "</a>"
 	case "url":
 		return `<a href="` + html.EscapeString(value) + `">`, "</a>"
+	case "mention":
+		username := strings.TrimPrefix(value, "@")
+		if username == "" {
+			return "", ""
+		}
+		return `<a href="https://t.me/` + html.EscapeString(username) + `">`, "</a>"
 	default:
 		return "", ""
 	}

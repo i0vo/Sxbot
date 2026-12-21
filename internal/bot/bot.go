@@ -1293,42 +1293,17 @@ func (b *Bot) sendWelcomeEditor(chatID int64, text string) {
 		prefix = "keyboard"
 	}
 	content := text
-	if b.keyboard && strings.TrimSpace(content) == "" {
-		content = "<b>底部键盘配置</b>"
-	}
-	if strings.TrimSpace(content) == "" {
-		content = "<b>欢迎文案配置</b>"
-	}
-	keyboard := make([][]inlineButton, 0, len(rows)+3)
-	keyboard = append(keyboard, []inlineButton{
-		customButton("新增一行", "6035162669948867129", "primary", fmt.Sprintf("%s:line:%d", prefix, expires)),
-		customButton("删除一行", "6039505337151655702", "danger", fmt.Sprintf("%s:rowdelete:%d:%d", prefix, selectedRow, expires)),
-	})
-	for r, buttons := range rows {
-		line := make([]inlineButton, 0, len(buttons))
-		if b.keyboard && r == 0 {
-			line = append(line, customButton("联系客服", "5224552373820614183", "", "keyboard:fixed"))
+	var markup inlineMarkup
+	if b.keyboard {
+		content, markup = keyboardEditorPanel(rows, selectedRow, expires)
+	} else {
+		if strings.TrimSpace(content) == "" {
+			content = "<b>欢迎文案配置</b>"
 		}
-		for c, button := range buttons {
-			label := button.Text
-			if label == "" {
-				label = "按钮"
-			}
-			line = append(line, customButton(label, buttonIcon(button), buttonStyle(button.Color), fmt.Sprintf("%s:button:%d:%d:%d", prefix, r, c, expires)))
-		}
-		line = append(line,
-			customButton("新增按钮", "5773677501825945508", "primary", fmt.Sprintf("%s:add:%d:%d", prefix, r, expires)),
-			customButton("删除按钮", "6039505337151655702", "danger", fmt.Sprintf("%s:buttondelete:%d:%d", prefix, r, expires)),
-		)
-		keyboard = append(keyboard, line)
-	}
-	keyboard = append(keyboard,
-		[]inlineButton{
-			customButton("保存并返回", "5938368005611195877", "success", fmt.Sprintf("%s:home:%d", prefix, expires)),
+		markup = inlineMarkup{InlineKeyboard: [][]inlineButton{{
 			customButton("返回", "5766902139376898645", "primary", fmt.Sprintf("%s:back:%d", prefix, expires)),
-		},
-	)
-	markup := inlineMarkup{InlineKeyboard: keyboard}
+		}}}
+	}
 	if isMedia {
 		b.mu.Lock()
 		b.media = false
@@ -1782,8 +1757,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.input = ""
 		b.mu.Unlock()
 		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>新建欢迎消息</b>
-发送文字或媒体。
-支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回", fmt.Sprintf("welcome:list:%d", expires))}}))
+发送文字或媒体。`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回", fmt.Sprintf("welcome:list:%d", expires))}}))
 	case "welcome:toggle":
 		if len(parts) >= 3 {
 			if id, err := strconv.ParseUint(parts[2], 10, 64); err == nil {
@@ -1811,7 +1785,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.mu.Unlock()
 		expires := time.Now().Add(ownerButtonTTL).Unix()
 		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>修改消息</b>
-发送新内容。支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("取消", "", "", fmt.Sprintf("welcome:resume:%d", expires))}}})
+发送新内容，原生格式和自定义 Emoji 会保留。`, inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("取消", "", "", fmt.Sprintf("welcome:resume:%d", expires))}}})
 	case "welcome:resume":
 		b.mu.Lock()
 		b.waiting = false
@@ -1878,7 +1852,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		expires := time.Now().Add(ownerButtonTTL).Unix()
 		markup := inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回首页", fmt.Sprintf("welcome:home:%d", expires))}})
 		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>修改消息</b>
-发送新内容。支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, markup)
+发送新内容，原生格式和自定义 Emoji 会保留。`, markup)
 	case "welcome:home":
 		b.mu.Lock()
 		draft := b.draft
