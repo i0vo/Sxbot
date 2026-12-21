@@ -53,7 +53,7 @@ func welcomeEditorPanel(id uint64, draft string, rows [][]editButton, expires in
 	if id != 0 {
 		title = fmt.Sprintf("编辑欢迎消息 #%d", id)
 	}
-	content := fmt.Sprintf("<b>%s</b>\n\n内容摘要\n<blockquote>%s</blockquote>\n\n下方按行排列的是消息附带的按钮，点击名称进行设置。\n修改后点击“保存消息”；返回列表不保存。", title, welcomeSummary(draft))
+	content := fmt.Sprintf("<b>%s</b>\n\n<blockquote>%s</blockquote>\n格式：<b>粗体</b> · <i>斜体</i> · <u>下划线</u> · <code>代码</code> · <a href=\"URL\">链接</a> · <blockquote>引用</blockquote>\n\n点击按钮编辑；完成后保存。", title, welcomeSummary(draft))
 	keyboard := [][]inlineButton{{
 		customButton("修改消息内容", "6037286673010660132", "primary", fmt.Sprintf("welcome:body:%d", expires)),
 		customButton("预览消息", "5884351885556585857", "", fmt.Sprintf("welcome:draft:%d", expires)),

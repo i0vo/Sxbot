@@ -1781,8 +1781,9 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.waiting = true
 		b.input = ""
 		b.mu.Unlock()
-		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
-请发送文字、图片或其他媒体。`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回列表", fmt.Sprintf("welcome:list:%d", expires))}}))
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>新建欢迎消息</b>
+发送文字或媒体。
+支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回", fmt.Sprintf("welcome:list:%d", expires))}}))
 	case "welcome:toggle":
 		if len(parts) >= 3 {
 			if id, err := strconv.ParseUint(parts[2], 10, 64); err == nil {
@@ -1809,7 +1810,8 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.input = ""
 		b.mu.Unlock()
 		expires := time.Now().Add(ownerButtonTTL).Unix()
-		b.editRichMessage(ctx, chatID, query.Message.MessageID, "<b>修改消息内容</b>\n请发送新的文字、图片或其他媒体。", inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("取消", "", "", fmt.Sprintf("welcome:resume:%d", expires))}}})
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>修改消息</b>
+发送新内容。支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("取消", "", "", fmt.Sprintf("welcome:resume:%d", expires))}}})
 	case "welcome:resume":
 		b.mu.Lock()
 		b.waiting = false
@@ -1875,8 +1877,8 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.mu.Unlock()
 		expires := time.Now().Add(ownerButtonTTL).Unix()
 		markup := inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回首页", fmt.Sprintf("welcome:home:%d", expires))}})
-		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
-请发送文字、图片或其他媒体。`, markup)
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>修改消息</b>
+发送新内容。支持：<b>粗体</b> · <i>斜体</i> · <code>代码</code> · <a href="URL">链接</a>`, markup)
 	case "welcome:home":
 		b.mu.Lock()
 		draft := b.draft
@@ -1989,10 +1991,10 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		}
 		b.mu.Unlock()
 		markup := inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回按钮编辑", fmt.Sprintf("%s:button:%d", backPrefix, expires))}})
-		if err := b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
-请发送文字、图片或其他媒体。`, markup); err != nil {
+		if err := b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>修改按钮名称</b>
+发送按钮文字。`, markup); err != nil {
 			b.log.Error("open button text edit", "err", err)
-			b.send(chatID, "请发送按钮文案")
+			b.send(chatID, "请发送按钮名称")
 		}
 	case "welcome:url", "keyboard:url":
 		b.mu.Lock()

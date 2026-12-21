@@ -34,6 +34,9 @@ func TestWelcomeInlinePanels(t *testing.T) {
 	if strings.Contains(body, "<tg-button") {
 		t.Fatal("embedded buttons in editor")
 	}
+	if !strings.Contains(body, `<b>粗体</b>`) || !strings.Contains(body, `<a href="URL">链接</a>`) {
+		t.Fatal("editor should show supported HTML syntax")
+	}
 	found = map[string]bool{}
 	labelFound := false
 	for _, line := range editor.InlineKeyboard {
