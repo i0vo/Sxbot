@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"pao/internal/bot"
-	"pao/internal/config"
-	"pao/internal/netmode"
-	"pao/internal/store"
+	"github.com/i0vo/Sxbot/internal/bot"
+	"github.com/i0vo/Sxbot/internal/config"
+	"github.com/i0vo/Sxbot/internal/netmode"
+	"github.com/i0vo/Sxbot/internal/store"
 )
 
 func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {

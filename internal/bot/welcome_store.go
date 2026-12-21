@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"pao/internal/store"
+	"github.com/i0vo/Sxbot/internal/store"
 )
 
 func (b *Bot) saveWelcome(ctx context.Context) error {

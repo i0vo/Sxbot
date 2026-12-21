@@ -1,4 +1,4 @@
-module pao
+module github.com/i0vo/Sxbot
 
 go 1.25
 

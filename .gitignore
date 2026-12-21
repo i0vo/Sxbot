@@ -1,7 +1,48 @@
+# Local configuration and credentials
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Air: local development only
+.air.toml
+.air.*.toml
+.air/
+
+# Go build, test and profiling output
+/bin/
+/dist/
+/build/
+/tmp/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+coverage/
+coverage.txt
+
+# Runtime data and backups
+*.log
+/logs/
+/backups/
+*.dump
+*.db
+*.sqlite
+*.sqlite3
+
+# Editors and operating systems
 .idea/
 .vscode/
-bin/
-tmp/
-*.exe
-*.log
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -7,8 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"pao/internal/app"
-	"pao/internal/config"
+	"github.com/i0vo/Sxbot/internal/app"
+	"github.com/i0vo/Sxbot/internal/config"
 )
 
 func main() {

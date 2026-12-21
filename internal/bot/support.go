@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"pao/internal/store"
+	"github.com/i0vo/Sxbot/internal/store"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )

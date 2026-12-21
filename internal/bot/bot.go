@@ -15,7 +15,7 @@ import (
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-	"pao/internal/store"
+	"github.com/i0vo/Sxbot/internal/store"
 )
 
 type UserStore interface {
@@ -202,7 +202,7 @@ func (b *Bot) Run(ctx context.Context) error {
 	})); err != nil {
 		return err
 	}
-	b.log.Info("started", "app", "pao", "bot", "@"+b.api.Self.UserName, "proxy", b.proxyOn)
+	b.log.Info("started", "app", "Sxbot", "bot", "@"+b.api.Self.UserName, "proxy", b.proxyOn)
 	if err := b.store.CleanupUpdates(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
 		b.log.Error("cleanup update history", "err", err)
 	}
