@@ -15,6 +15,8 @@ import (
 
 func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	db, err := store.Open(ctx, store.Config{
+		Type: cfg.DBType,
+		File: cfg.DBFile,
 		Host: cfg.DBHost,
 		Port: cfg.DBPort,
 		User: cfg.DBUser,

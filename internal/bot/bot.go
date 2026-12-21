@@ -910,7 +910,7 @@ func (b *Bot) sendPanel(ctx context.Context, chatID int64) {
 	}
 	var table strings.Builder
 	fmt.Fprintf(&table, "<b>%s 配置页面</b>", emojiPanel)
-	fmt.Fprintf(&table, "<blockquote expandable>%s 欢迎回来</blockquote><table bordered striped compact>", emojiPlane)
+	fmt.Fprintf(&table, "<blockquote expandable>%s 欢迎回来</blockquote><table compact>", emojiPlane)
 	table.WriteString("<tr><th>项目</th><th>当前值</th></tr>")
 	welcomeState := "否"
 	if rows, err := b.store.Welcomes(ctx); err == nil && len(rows) > 0 {
@@ -960,7 +960,7 @@ func (b *Bot) sendAdminList(ctx context.Context, chatID int64) {
 		return
 	}
 	var body strings.Builder
-	body.WriteString("<b>管理员配置</b><table bordered striped compact><tr><th>" + emojiPanel + " 操作</th><th>" + emojiName + " 名称</th><th>" + emojiLink + " 用户名</th><th>" + emojiState + " 状态</th><th>" + emojiUser + " 角色</th></tr>")
+	body.WriteString("<b>管理员配置</b><table compact><tr><th>" + emojiPanel + " 操作</th><th>" + emojiName + " 名称</th><th>" + emojiLink + " 用户名</th><th>" + emojiState + " 状态</th><th>" + emojiUser + " 角色</th></tr>")
 	exp := time.Now().Add(ownerButtonTTL).Unix()
 	if b.adminIndex < 0 {
 		b.adminIndex = 0
@@ -1064,7 +1064,7 @@ func (b *Bot) sendWelcomeList(ctx context.Context, chatID int64) {
 		return
 	}
 	var html strings.Builder
-	html.WriteString("<b>欢迎配置列表</b><table bordered striped compact><tr><th>" + emojiKey + " 广告编号</th><th>" + emojiState + " 状态</th><th>" + emojiStar + " 权重</th><th>" + emojiPanel + " 操作</th></tr>")
+	html.WriteString("<b>欢迎配置列表</b><table compact><tr><th>" + emojiKey + " 广告编号</th><th>" + emojiState + " 状态</th><th>" + emojiStar + " 权重</th><th>" + emojiPanel + " 操作</th></tr>")
 	for _, row := range rows {
 		state := "禁用"
 		if row.Enabled {

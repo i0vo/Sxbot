@@ -8,9 +8,12 @@ import (
 	"math/rand"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -22,6 +25,8 @@ type Store struct {
 }
 
 type Config struct {
+	Type string
+	File string
 	Host string
 	Port int
 	User string
@@ -98,7 +103,35 @@ func (Setting) TableName() string { return "cfg" }
 func (User) TableName() string { return "usr" }
 
 func Open(ctx context.Context, cfg Config) (*Store, error) {
-	db, err := gorm.Open(postgres.Open(cfg.dsn()), &gorm.Config{
+	var driver gorm.Dialector
+	switch cfg.Type {
+	case "", "postgres":
+		driver = postgres.Open(cfg.dsn())
+	case "sqlite":
+		if cfg.File == "" {
+			return nil, errors.New("SQLite file path is required")
+		}
+		path, err := filepath.Abs(cfg.File)
+		if err != nil {
+			return nil, fmt.Errorf("resolve SQLite file: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return nil, fmt.Errorf("create SQLite directory: %w", err)
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, fmt.Errorf("create SQLite file: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			return nil, fmt.Errorf("close SQLite file: %w", err)
+		}
+		// Keep Windows drive letters intact in SQLite file URIs.
+		dsn := "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+		driver = sqlite.Open(dsn + "?_pragma=busy_timeout(5000)")
+	default:
+		return nil, fmt.Errorf("unsupported database type %q", cfg.Type)
+	}
+	db, err := gorm.Open(driver, &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
@@ -109,8 +142,13 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get database handle: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(int(cfg.Max))
-	sqlDB.SetMaxIdleConns(int(cfg.Max))
+	max := int(cfg.Max)
+	if cfg.Type == "sqlite" {
+		// Serialize local writes; SQLite does not support PostgreSQL row locks.
+		max = 1
+	}
+	sqlDB.SetMaxOpenConns(max)
+	sqlDB.SetMaxIdleConns(max)
 	if err := sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping database: %w", err)

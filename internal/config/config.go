@@ -19,6 +19,8 @@ type Config struct {
 	ProxyOn bool
 	Proxy   string
 	DBHost  string
+	DBType  string
+	DBFile  string
 	DBPort  int
 	DBUser  string
 	DBPass  string
@@ -28,7 +30,9 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("read .env: %w", err)
+	}
 
 	ownerID, err := int64Env("OWNER_ID")
 	if err != nil {
@@ -38,13 +42,20 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dbMax, err := intEnv("DB_MAX", 10)
-	if err != nil {
-		return Config{}, err
+	dbType := strings.ToLower(env("DB_TYPE", "postgres"))
+	if dbType != "postgres" && dbType != "sqlite" {
+		return Config{}, errors.New("DB_TYPE must be postgres or sqlite")
 	}
-	dbPort, err := intEnv("DB_PORT", 5432)
-	if err != nil {
-		return Config{}, err
+	dbMax, dbPort := 10, 5432
+	if dbType == "postgres" {
+		dbMax, err = intEnv("DB_MAX", 10)
+		if err != nil {
+			return Config{}, err
+		}
+		dbPort, err = intEnv("DB_PORT", 5432)
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	proxyOn, err := boolEnv("TG_PROXY_ENABLED", false)
 	if err != nil {
@@ -52,6 +63,8 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
+		DBType:  dbType,
+		DBFile:  env("DB_FILE", "data/sxbot.db"),
 		OwnerID: ownerID,
 		Token:   strings.TrimSpace(os.Getenv("BOT_TOKEN")),
 		GroupID: groupID,
@@ -70,7 +83,7 @@ func Load() (Config, error) {
 	if cfg.Token == "" {
 		return Config{}, errors.New("BOT_TOKEN is required")
 	}
-	if cfg.DBPort < 1 || cfg.DBPort > 65535 {
+	if cfg.DBType == "postgres" && (cfg.DBPort < 1 || cfg.DBPort > 65535) {
 		return Config{}, errors.New("DB_PORT must be between 1 and 65535")
 	}
 	if cfg.DBMax < 1 {
