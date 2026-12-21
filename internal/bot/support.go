@@ -164,10 +164,8 @@ func (b *Bot) startSupportMessage(ctx context.Context, msg *tgbotapi.Message) er
 	if name == "" {
 		name = strconv.FormatInt(int64(msg.From.ID), 10)
 	}
-	content := fmt.Sprintf(`<tg-emoji emoji-id="5904630315946611415">👤</tg-emoji> <b>尊敬的 %s</b>
-您稍等片刻，客服正在火速赶来！！！
-马上联系您！
-请说明你的问题，回复会更快`, html.EscapeString(name))
+	content := fmt.Sprintf(`<b>你好，%s。</b>
+请描述你的问题，客服会尽快回复。`, html.EscapeString(name))
 	if err := b.sendRichMessage(ctx, msg.Chat.ID, content, nil); err != nil {
 		b.log.Error("send support notice", "err", err)
 		return err

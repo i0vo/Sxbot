@@ -1058,42 +1058,19 @@ func (b *Bot) renderPanel(ctx context.Context, chatID int64, content string, mar
 }
 
 func (b *Bot) sendWelcomeList(ctx context.Context, chatID int64) {
+	b.mu.Lock()
+	b.waiting = false
+	b.input = ""
+	b.mu.Unlock()
 	rows, err := b.store.Welcomes(ctx)
 	if err != nil {
 		b.log.Error("list welcome", "err", err)
 		return
 	}
-	var html strings.Builder
-	html.WriteString("<b>欢迎配置列表</b><table compact><tr><th>" + emojiKey + " 广告编号</th><th>" + emojiState + " 状态</th><th>" + emojiStar + " 权重</th><th>" + emojiPanel + " 操作</th></tr>")
-	for _, row := range rows {
-		state := "禁用"
-		if row.Enabled {
-			state = "启用"
-		}
-		fmt.Fprintf(&html, "<tr><td>%s %d</td><td>%s</td><td>%d</td><td>编辑 · 启用/禁用 · 删除</td></tr>", emojiKey, row.ID, state, row.Weight)
+	content, markup := welcomeListPanel(rows, time.Now().Add(ownerButtonTTL).Unix())
+	if err := b.renderPanel(ctx, chatID, content, markup); err != nil {
+		b.log.Error("render welcome list", "err", err)
 	}
-	html.WriteString("</table>")
-	exp := time.Now().Add(ownerButtonTTL).Unix()
-	keyboard := [][]inlineButton{{customButton("创建欢迎文案", "5773677501825945508", "primary", fmt.Sprintf("welcome:create:%d", exp))}}
-	for _, row := range rows {
-		keyboard = append(keyboard, []inlineButton{
-			customButton("编辑 "+strconv.FormatUint(row.ID, 10), "6037286673010660132", "primary", fmt.Sprintf("welcome:open:%d:%d", row.ID, exp)),
-			customButton("启用/禁用", "6039587087559168309", "success", fmt.Sprintf("welcome:toggle:%d:%d", row.ID, exp)),
-			customButton("权重", "5776424837786374634", "primary", fmt.Sprintf("welcome:weight:%d:%d", row.ID, exp)),
-			customButton("预览", "5884351885556585857", "success", fmt.Sprintf("welcome:preview:%d:%d", row.ID, exp)),
-			customButton("删除", "6039505337151655702", "danger", fmt.Sprintf("welcome:delete:%d:%d", row.ID, exp)),
-		})
-	}
-	keyboard = append(keyboard, []inlineButton{customButton("返回首页", "5938368005611195877", "success", fmt.Sprintf("welcome:panel:%d", exp))})
-	markup := inlineMarkup{InlineKeyboard: keyboard}
-	b.mu.Lock()
-	messageID := b.msgID
-	b.mu.Unlock()
-	if messageID > 0 {
-		_ = b.editRichMessage(ctx, chatID, messageID, html.String(), markup)
-		return
-	}
-	_ = b.sendRichMessage(ctx, chatID, html.String(), markup)
 }
 
 func (b *Bot) takeWelcomeText(ctx context.Context, msg *tgbotapi.Message, entities, captionEntities []richEntity) bool {
@@ -1287,6 +1264,8 @@ func (b *Bot) sendWelcomeEditor(chatID int64, text string) {
 	b.page = "welcome"
 	messageID := b.msgID
 	isMedia := b.media
+	welcomeID := b.welcomeID
+	keyboardPage := b.keyboard
 	selectedRow := b.row
 	expires := time.Now().Add(ownerButtonTTL).Unix()
 	b.expire = time.Unix(expires, 0)
@@ -1295,6 +1274,19 @@ func (b *Bot) sendWelcomeEditor(chatID int64, text string) {
 		rows[i] = append([]editButton(nil), b.rows[i]...)
 	}
 	b.mu.Unlock()
+	if !keyboardPage {
+		content, markup := welcomeEditorPanel(welcomeID, text, rows, expires)
+		if isMedia {
+			b.mu.Lock()
+			b.media = false
+			b.msgID = 0
+			b.mu.Unlock()
+		}
+		if err := b.renderPanel(context.Background(), chatID, content, markup); err != nil {
+			b.log.Error("render welcome editor", "err", err)
+		}
+		return
+	}
 	b.log.Info("render keyboard editor", "keyboard", b.keyboard, "message", messageID, "rows", len(rows))
 	prefix := "welcome"
 	if b.keyboard {
@@ -1359,6 +1351,7 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 		rows[i] = append([]editButton(nil), b.rows[i]...)
 	}
 	draft, keyboardPage := b.draft, b.keyboard
+	welcomeID := b.welcomeID
 	selectedRow, selectedCol := b.row, b.col
 	b.mu.Unlock()
 	if keyboardPage {
@@ -1418,9 +1411,27 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 		}
 		return
 	}
-	if asset, err := b.store.WelcomeAsset(ctx); err == nil && asset.ID != "" && asset.Kind != "" && asset.Kind != "text" {
+	if strings.HasPrefix(draft, "【媒体已挂载】") {
+		asset, err := b.store.WelcomeAsset(ctx)
+		if err != nil {
+			b.log.Error("load draft media", "err", err)
+			return
+		}
 		b.sendAssetWithMarkup(chatID, asset, markup)
 		return
+	}
+	if welcomeID != 0 {
+		items, err := b.store.Welcomes(ctx)
+		if err != nil {
+			b.log.Error("load preview welcome", "err", err)
+			return
+		}
+		for _, item := range items {
+			if item.ID == welcomeID && item.Kind != "text" && item.Value == draft {
+				b.sendAssetWithMarkup(chatID, store.WelcomeAsset{Kind: item.Kind, ID: item.Value, Caption: item.Caption}, markup)
+				return
+			}
+		}
 	}
 	if draft == "" {
 		if row, err := b.store.ActiveWelcome(ctx); err == nil {
@@ -1526,8 +1537,15 @@ func (b *Bot) sendButtonEditor(chatID int64) {
 	isMedia := b.media
 	b.expire = time.Unix(expires, 0)
 	b.mu.Unlock()
-	content := fmt.Sprintf(`<b>%s 按钮编辑</b>`, emojiState)
-	selectedIcon := "5924722061288150929"
+	linkText := "未设置"
+	if selectedURL != "" {
+		linkText = html.EscapeString(selectedURL)
+	}
+	content := fmt.Sprintf("<b>按钮设置</b>\n\n名称：%s\n链接：%s\n颜色：%s\n\n设置完成后返回，最后在欢迎消息页保存。", html.EscapeString(selectedText), linkText, colorText)
+	if b.keyboard {
+		content = fmt.Sprintf("<b>底部按钮设置</b>\n\n名称：%s\n回复内容：%s\n状态：%s\n颜色：%s", html.EscapeString(selectedText), contentState, enabledState, colorText)
+	}
+	selectedIcon := ""
 	if b.row >= 0 && b.row < len(b.rows) && b.col >= 0 && b.col < len(b.rows[b.row]) && b.rows[b.row][b.col].Icon != "" {
 		selectedIcon = b.rows[b.row][b.col].Icon
 	}
@@ -1535,17 +1553,17 @@ func (b *Bot) sendButtonEditor(chatID int64) {
 	preview.URL = selectedURL
 	rows := [][]inlineButton{{preview}}
 	if b.keyboard {
-		rows[0] = append(rows[0], customButton("预览", "5884351885556585857", "primary", fmt.Sprintf("keyboard:preview:%d", expires)))
+		rows[0] = append(rows[0], customButton("预览", "", "primary", fmt.Sprintf("keyboard:preview:%d", expires)))
 	}
 	if b.keyboard {
 		rows = append(rows,
-			[]inlineButton{customButton("按钮名称", "6032653721853234759", "primary", fmt.Sprintf("keyboard:text:%d", expires)), customButton("图标ID", "5891211339170326418", "primary", fmt.Sprintf("keyboard:icon:%d", expires)), customButton("文案:"+contentState, "6037286673010660132", "primary", fmt.Sprintf("keyboard:content:%d", expires)), customButton("状态:"+enabledState, "6039505337151655702", "primary", fmt.Sprintf("keyboard:toggle:%d", expires))},
+			[]inlineButton{customButton("按钮名称", "6032653721853234759", "primary", fmt.Sprintf("keyboard:text:%d", expires)), customButton("设置按钮图标", "5891211339170326418", "primary", fmt.Sprintf("keyboard:icon:%d", expires)), customButton("文案:"+contentState, "6037286673010660132", "primary", fmt.Sprintf("keyboard:content:%d", expires)), customButton("状态:"+enabledState, "6039505337151655702", "primary", fmt.Sprintf("keyboard:toggle:%d", expires))},
 			[]inlineButton{customButton("按钮配色("+colorText+")", "5924722061288150929", buttonStyle(selectedColor), fmt.Sprintf("keyboard:color:%d", expires)), customButton("删除", "6039505337151655702", "danger", fmt.Sprintf("keyboard:delete:%d", expires)), customButton("保存并返回", "5938368005611195877", "success", fmt.Sprintf("keyboard:home:%d", expires)), customButton("返回", "5766902139376898645", "primary", fmt.Sprintf("keyboard:backbutton:%d", expires))},
 		)
 	} else {
 		rows = append(rows,
-			[]inlineButton{customButton("修改文案", "6032653721853234759", "primary", fmt.Sprintf("welcome:text:%d", expires)), customButton("图标ID", "5891211339170326418", "primary", fmt.Sprintf("welcome:icon:%d", expires)), customButton("按钮链接", "5766902139376898645", "primary", fmt.Sprintf("welcome:url:%d", expires))},
-			[]inlineButton{customButton("按钮颜色("+colorText+")", "5924722061288150929", buttonStyle(selectedColor), fmt.Sprintf("welcome:color:%d", expires)), customButton("保存并返回", "5938368005611195877", "success", fmt.Sprintf("welcome:home:%d", expires)), customButton("返回", "5766902139376898645", "primary", fmt.Sprintf("welcome:backbutton:%d", expires))},
+			[]inlineButton{customButton("修改按钮名称", "6032653721853234759", "primary", fmt.Sprintf("welcome:text:%d", expires)), customButton("设置按钮图标", "5891211339170326418", "primary", fmt.Sprintf("welcome:icon:%d", expires)), customButton("设置跳转链接", "5766902139376898645", "primary", fmt.Sprintf("welcome:url:%d", expires))},
+			[]inlineButton{customButton("按钮颜色("+colorText+")", "5924722061288150929", buttonStyle(selectedColor), fmt.Sprintf("welcome:color:%d", expires)), customButton("完成按钮设置", "5938368005611195877", "success", fmt.Sprintf("welcome:backbutton:%d", expires))},
 		)
 	}
 	markup := inlineMarkup{InlineKeyboard: rows}
@@ -1644,6 +1662,10 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 				b.previewWelcome(ctx, chatID, id)
 			}
 		}
+		b.mu.Lock()
+		b.msgID = query.Message.MessageID
+		b.chatID = chatID
+		b.mu.Unlock()
 		_, _ = b.api.Request(tgbotapi.NewCallback(query.ID, "已发送预览"))
 		return
 	case "keyboard:preview":
@@ -1759,7 +1781,8 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.waiting = true
 		b.input = ""
 		b.mu.Unlock()
-		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>请发送文案！</b>`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回列表", fmt.Sprintf("welcome:list:%d", expires))}}))
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
+请发送文字、图片或其他媒体。`, inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回列表", fmt.Sprintf("welcome:list:%d", expires))}}))
 	case "welcome:toggle":
 		if len(parts) >= 3 {
 			if id, err := strconv.ParseUint(parts[2], 10, 64); err == nil {
@@ -1774,6 +1797,35 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			}
 		}
 		b.sendWelcomeList(ctx, chatID)
+	case "welcome:draft":
+		b.previewEditor(ctx, chatID)
+		b.mu.Lock()
+		b.msgID = query.Message.MessageID
+		b.chatID = chatID
+		b.mu.Unlock()
+	case "welcome:body":
+		b.mu.Lock()
+		b.waiting = true
+		b.input = ""
+		b.mu.Unlock()
+		expires := time.Now().Add(ownerButtonTTL).Unix()
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, "<b>修改消息内容</b>\n请发送新的文字、图片或其他媒体。", inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("取消", "", "", fmt.Sprintf("welcome:resume:%d", expires))}}})
+	case "welcome:resume":
+		b.mu.Lock()
+		b.waiting = false
+		draft := b.draft
+		b.mu.Unlock()
+		b.sendWelcomeEditor(chatID, draft)
+	case "welcome:remove":
+		if len(parts) < 4 {
+			return
+		}
+		id, err := strconv.ParseUint(parts[2], 10, 64)
+		if err != nil {
+			return
+		}
+		expires := time.Now().Add(ownerButtonTTL).Unix()
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, fmt.Sprintf("<b>删除欢迎消息 #%d？</b>\n删除后无法恢复。", id), inlineMarkup{InlineKeyboard: [][]inlineButton{{customButton("确认删除", "", "danger", fmt.Sprintf("welcome:delete:%d:%d", id, expires)), customButton("取消", "", "", fmt.Sprintf("welcome:open:%d:%d", id, expires))}}})
 	case "welcome:delete":
 		if len(parts) >= 3 {
 			if id, err := strconv.ParseUint(parts[2], 10, 64); err == nil {
@@ -1823,7 +1875,8 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.mu.Unlock()
 		expires := time.Now().Add(ownerButtonTTL).Unix()
 		markup := inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回首页", fmt.Sprintf("welcome:home:%d", expires))}})
-		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>请发送文案！</b>`, markup)
+		b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
+请发送文字、图片或其他媒体。`, markup)
 	case "welcome:home":
 		b.mu.Lock()
 		draft := b.draft
@@ -1839,7 +1892,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 				return
 			}
 		}
-		b.sendPanel(ctx, chatID)
+		b.sendWelcomeList(ctx, chatID)
 	case "welcome:back", "keyboard:back":
 		b.mu.Lock()
 		b.waiting = false
@@ -1936,7 +1989,8 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		}
 		b.mu.Unlock()
 		markup := inlineKeyboard([][]tgbotapi.InlineKeyboardButton{{tgbotapi.NewInlineKeyboardButtonData("返回按钮编辑", fmt.Sprintf("%s:button:%d", backPrefix, expires))}})
-		if err := b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>请发送文案！</b>`, markup); err != nil {
+		if err := b.editRichMessage(ctx, chatID, query.Message.MessageID, `<b>欢迎消息内容</b>
+请发送文字、图片或其他媒体。`, markup); err != nil {
 			b.log.Error("open button text edit", "err", err)
 			b.send(chatID, "请发送按钮文案")
 		}
@@ -2158,7 +2212,8 @@ func min(a, b int) int {
 
 func isWelcomeEditorAction(action string) bool {
 	switch action {
-	case "welcome:home", "welcome:back", "welcome:backbutton", "welcome:button",
+	case "welcome:draft", "welcome:body", "welcome:resume", "welcome:remove",
+		"welcome:home", "welcome:back", "welcome:backbutton", "welcome:button",
 		"welcome:color", "welcome:text", "welcome:url", "welcome:icon",
 		"welcome:rowdelete", "welcome:buttondelete", "welcome:line", "welcome:add":
 		return true
