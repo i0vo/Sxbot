@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -19,6 +20,21 @@ import (
 )
 
 type UserStore interface {
+	ReleaseVerification(context.Context, int64, string, int64, int) (bool, error)
+	UpdateVerification(context.Context, store.Verification) (bool, error)
+	CancelVerification(context.Context, store.Verification) error
+	QueuePollAnswer(context.Context, store.ProcessedUpdate) error
+	PendingPollAnswers(context.Context) ([]store.ProcessedUpdate, error)
+	RecoverVerificationJobs(context.Context) (int64, error)
+	DueVerificationJobs(context.Context, time.Time) ([]store.VerificationJob, error)
+	ClaimVerificationJob(context.Context, string) (bool, error)
+	SaveVerificationJob(context.Context, store.VerificationJob) error
+	VerifyConfig(context.Context) (store.VerifyConfig, error)
+	SetVerifyConfig(context.Context, store.VerifyConfig) error
+	Verification(context.Context, int64) (store.Verification, error)
+	SaveVerification(context.Context, store.Verification) error
+	DueVerifications(context.Context, time.Time) ([]store.Verification, error)
+	FinishVerification(context.Context, int64, string, *int, time.Time) (store.Verification, bool, error)
 	SaveUser(ctx context.Context, uid int64, name, uname string) error
 	UserCount(ctx context.Context) (int64, error)
 	Buttons(ctx context.Context) (string, error)
@@ -90,6 +106,7 @@ type Bot struct {
 	draft       string
 	colorOn     bool
 	msgID       int
+	panels      map[int64]int
 	chatID      int64
 	expire      time.Time
 	rows        [][]editButton
@@ -105,6 +122,7 @@ type Bot struct {
 	rate        map[int64]*messageRate
 	keyboardVer map[int64]string
 	sessionMu   sync.Mutex
+	verifyMu    sync.Mutex
 }
 
 type messageRate struct {
@@ -116,7 +134,7 @@ func (b *Bot) logAction(action string, args ...any) {
 	b.log.Info("action", append([]any{"action", action}, args...)...)
 }
 func (b *Bot) logFailure(action string, err error, args ...any) {
-	b.log.Error("action failed", append([]any{"action", action, "err", err}, args...)...)
+	b.log.Error("action failed", append([]any{"action", action, "err", telegramRequestError(err)}, args...)...)
 }
 
 const ownerButtonTTL = 25 * time.Minute
@@ -179,7 +197,7 @@ func buttonStyle(color int) string {
 func New(token, endpoint string, client *http.Client, store UserStore, ownerID, groupID int64, proxyOn bool, log *slog.Logger) (*Bot, error) {
 	api, err := tgbotapi.NewBotAPIWithClient(token, endpoint+"/bot%s/%s", client)
 	if err != nil {
-		return nil, err
+		return nil, telegramRequestError(err)
 	}
 	return &Bot{
 		api:         api,
@@ -192,6 +210,7 @@ func New(token, endpoint string, client *http.Client, store UserStore, ownerID, 
 		log:         log,
 		rate:        make(map[int64]*messageRate),
 		keyboardVer: make(map[int64]string),
+		panels:      make(map[int64]int),
 	}, nil
 }
 
@@ -206,10 +225,17 @@ func (b *Bot) Run(ctx context.Context) error {
 	if err := b.store.CleanupUpdates(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
 		b.log.Error("cleanup update history", "err", err)
 	}
+	if uncertain, err := b.store.RecoverVerificationJobs(ctx); err != nil {
+		return fmt.Errorf("recover verification jobs: %w", err)
+	} else if uncertain > 0 {
+		b.log.Warn("verification delivery needs review", "uncertain", uncertain)
+	}
 	cleanupDone := make(chan struct{})
 	defer close(cleanupDone)
 	go b.updateCleanupLoop(ctx, cleanupDone)
 	go b.sessionTimeoutLoop(ctx, cleanupDone)
+	go b.verificationLoop(ctx, cleanupDone)
+	go b.verificationJobsLoop(ctx, cleanupDone)
 	var offset int64
 	for {
 		updates, err := b.receiveUpdates(ctx, offset)
@@ -225,9 +251,24 @@ func (b *Bot) Run(ctx context.Context) error {
 				continue
 			}
 		}
+		if err := b.queuePollAnswers(ctx, updates, time.Now()); err != nil {
+			b.logFailure("persist_poll_answers", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		if err := b.processPollAnswers(ctx); err != nil {
+			b.logFailure("verification_answers", err)
+		}
 		for _, update := range updates {
 			if update.UpdateID >= offset {
 				offset = update.UpdateID + 1
+			}
+			if update.PollAnswer != nil {
+				continue
 			}
 			accepted, markErr := b.store.BeginUpdate(ctx, update.UpdateID)
 			if markErr != nil || !accepted {
@@ -242,7 +283,9 @@ func (b *Bot) Run(ctx context.Context) error {
 				threadID = update.Message.MessageThreadID
 			}
 			b.handle(ctx, update.telegramUpdate(), entities, captionEntities, threadID)
-			_ = b.store.CompleteUpdate(ctx, update.UpdateID)
+			if err := b.store.CompleteUpdate(ctx, update.UpdateID); err != nil {
+				b.logFailure("complete_update", err, "update", update.UpdateID)
+			}
 		}
 	}
 }
@@ -293,7 +336,7 @@ func (b *Bot) updateCleanupLoop(ctx context.Context, done <-chan struct{}) {
 }
 
 func (b *Bot) receiveUpdates(ctx context.Context, offset int64) ([]incomingUpdate, error) {
-	payload, err := json.Marshal(map[string]interface{}{"offset": offset, "timeout": 30, "allowed_updates": []string{"message", "callback_query"}})
+	payload, err := json.Marshal(map[string]interface{}{"offset": offset, "timeout": 30, "allowed_updates": []string{"message", "callback_query", "poll_answer"}})
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +347,7 @@ func (b *Bot) receiveUpdates(ctx context.Context, offset int64) ([]incomingUpdat
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, telegramRequestError(err)
 	}
 	defer resp.Body.Close()
 	var result struct {
@@ -333,6 +376,16 @@ func (b *Bot) handle(ctx context.Context, update tgbotapi.Update, entities, capt
 	if msg.Chat.ID != b.groupID {
 		if status, err := b.store.UserStatus(ctx, int64(msg.From.ID)); err == nil && status == store.StatusBanned {
 			return
+		}
+		if msg.From.ID != b.ownerID {
+			row, err := b.store.Verification(ctx, msg.From.ID)
+			if err != nil {
+				b.logFailure("verification_status", err, "user", msg.From.ID)
+				return
+			}
+			if row.Permanent || (row.BlockedUntil != nil && time.Now().Before(*row.BlockedUntil)) {
+				return
+			}
 		}
 		if msg.From.ID != b.ownerID && !b.allowUserMessage(msg.From.ID) {
 			b.log.Warn("user message rate limited", "user", msg.From.ID)
@@ -363,7 +416,10 @@ func (b *Bot) handle(ctx context.Context, update tgbotapi.Update, entities, capt
 			if msg.Text == "联系客服" {
 				b.logAction("support_button", "user", msg.From.ID, "chat", msg.Chat.ID)
 				if err := b.startSupportMessage(ctx, msg); err != nil {
-					b.logFailure("support_button", err, "user", msg.From.ID, "chat", msg.Chat.ID)
+					if !errors.Is(err, errVerifyRequired) {
+						b.logFailure("support_button", err, "user", msg.From.ID, "chat", msg.Chat.ID)
+						b.send(msg.Chat.ID, "暂时无法接入客服，请稍后重试。")
+					}
 				} else if ok := b.forwardUserMessage(ctx, msg, entities); !ok {
 					b.logAction("support_button_forward_skipped", "user", msg.From.ID, "chat", msg.Chat.ID)
 				}
@@ -390,6 +446,7 @@ func (b *Bot) handle(ctx context.Context, update tgbotapi.Update, entities, capt
 	if msg.From.ID == b.ownerID {
 		b.mu.Lock()
 		b.msgID = 0
+		delete(b.panels, msg.Chat.ID)
 		b.mu.Unlock()
 		b.sendPanel(ctx, msg.Chat.ID)
 		return
@@ -523,7 +580,7 @@ func (b *Bot) sendBottomKeyboard(ctx context.Context, chatID int64) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		b.log.Error("send bottom keyboard request", "chat", chatID, "err", err)
+		b.log.Error("send bottom keyboard request", "chat", chatID, "err", telegramRequestError(err))
 		return
 	}
 	defer resp.Body.Close()
@@ -695,7 +752,7 @@ func (b *Bot) sendMediaHTML(ctx context.Context, chatID int64, asset store.Welco
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return telegramRequestError(err)
 	}
 	defer resp.Body.Close()
 	var result struct {
@@ -711,10 +768,12 @@ func (b *Bot) sendMediaHTML(ctx context.Context, chatID int64, asset store.Welco
 	if !result.OK {
 		return fmt.Errorf("send media: %s", result.Description)
 	}
-	b.mu.Lock()
-	b.msgID = result.Result.MessageID
-	b.chatID = chatID
-	b.mu.Unlock()
+	if chatID == b.ownerID {
+		b.mu.Lock()
+		b.msgID, b.chatID = result.Result.MessageID, chatID
+		b.panels[chatID] = result.Result.MessageID
+		b.mu.Unlock()
+	}
 	return nil
 }
 
@@ -948,6 +1007,16 @@ func (b *Bot) sendPanel(ctx context.Context, chatID int64) {
 	}, {
 		customButton(modeText, "5904258298764334001", map[string]string{"permanent": "success", "ten_min": "danger", "manual": "primary"}[mode], fmt.Sprintf("session:mode:%d", expires)),
 	}}}
+	verify, err := b.store.VerifyConfig(ctx)
+	if err != nil {
+		b.logFailure("load_verification_config", err)
+		b.send(chatID, "验证配置加载失败")
+		return
+	}
+	markup.InlineKeyboard = append(markup.InlineKeyboard, []inlineButton{customButton("人机模式 · "+verifyModes[verify.Mode], "", "", fmt.Sprintf("verify:mode:%d", expires))})
+	if verify.Mode != "off" {
+		markup.InlineKeyboard = append(markup.InlineKeyboard, []inlineButton{customButton("验证配置", "", "", fmt.Sprintf("verify:config:%d", expires))})
+	}
 	if err := b.renderPanel(ctx, chatID, table.String(), markup); err != nil {
 		b.log.Error("send panel", "err", err, "chat", chatID)
 	}
@@ -1049,12 +1118,12 @@ func (b *Bot) deleteMessage(ctx context.Context, chatID int64, messageID int) er
 
 func (b *Bot) renderPanel(ctx context.Context, chatID int64, content string, markup inlineMarkup) error {
 	b.mu.Lock()
-	messageID := b.msgID
+	messageID := b.panels[chatID]
 	b.mu.Unlock()
 	if messageID > 0 {
 		return b.editRichMessage(ctx, chatID, messageID, content, markup)
 	}
-	return b.sendRichMessage(ctx, chatID, content, markup)
+	return b.sendPanelMessage(ctx, chatID, content, markup)
 }
 
 func (b *Bot) sendWelcomeList(ctx context.Context, chatID int64) {
@@ -1081,6 +1150,9 @@ func (b *Bot) takeWelcomeText(ctx context.Context, msg *tgbotapi.Message, entiti
 	b.mu.Unlock()
 	if !waiting || msg.IsCommand() {
 		return false
+	}
+	if b.takeVerifyInput(ctx, msg, input) {
+		return true
 	}
 	if msg.Text == "" {
 		if asset, ok := mediaAsset(msg); ok {
@@ -1280,6 +1352,7 @@ func (b *Bot) sendWelcomeEditor(chatID int64, text string) {
 			b.mu.Lock()
 			b.media = false
 			b.msgID = 0
+			delete(b.panels, chatID)
 			b.mu.Unlock()
 		}
 		if err := b.renderPanel(context.Background(), chatID, content, markup); err != nil {
@@ -1308,12 +1381,12 @@ func (b *Bot) sendWelcomeEditor(chatID int64, text string) {
 		b.mu.Lock()
 		b.media = false
 		b.mu.Unlock()
-		_ = b.sendRichMessage(context.Background(), chatID, content, markup)
+		_ = b.sendPanelMessage(context.Background(), chatID, content, markup)
 		return
 	}
 	if err := b.editRichMessage(context.Background(), chatID, messageID, content, markup); err != nil {
 		b.log.Error("render keyboard editor", "message", messageID, "err", err)
-		if sendErr := b.sendRichMessage(context.Background(), chatID, content, markup); sendErr != nil {
+		if sendErr := b.sendPanelMessage(context.Background(), chatID, content, markup); sendErr != nil {
 			b.log.Error("render keyboard editor fallback", "err", sendErr)
 		}
 	}
@@ -1335,7 +1408,7 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 			selected = rows[selectedRow][selectedCol]
 		}
 		if selected.Content == "" {
-			if err := b.sendRichMessage(ctx, chatID, "<b>此按钮尚未配置返回文案</b>", nil); err != nil {
+			if err := b.sendPanelMessage(ctx, chatID, "<b>此按钮尚未配置返回文案</b>", nil); err != nil {
 				b.log.Error("preview keyboard content", "err", err)
 			}
 			return
@@ -1348,7 +1421,7 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 				b.log.Error("preview keyboard media, fallback to content", "err", err)
 			}
 		}
-		if err := b.sendRichMessage(ctx, chatID, selected.Content, nil); err != nil {
+		if err := b.sendPanelMessage(ctx, chatID, selected.Content, nil); err != nil {
 			b.log.Error("preview keyboard content", "err", err)
 		}
 		return
@@ -1381,7 +1454,7 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 		if draft == "" {
 			draft = "<b>底部键盘预览</b>"
 		}
-		if err := b.sendRichMessage(ctx, chatID, draft, markup); err != nil {
+		if err := b.sendPanelMessage(ctx, chatID, draft, markup); err != nil {
 			b.log.Error("preview keyboard", "err", err)
 		}
 		return
@@ -1416,7 +1489,7 @@ func (b *Bot) previewEditor(ctx context.Context, chatID int64) {
 	if draft == "" {
 		draft = "Hi"
 	}
-	if err := b.sendRichMessage(ctx, chatID, draft, markup); err != nil {
+	if err := b.sendPanelMessage(ctx, chatID, draft, markup); err != nil {
 		b.log.Error("preview welcome", "err", err)
 	}
 }
@@ -1465,7 +1538,7 @@ func (b *Bot) previewWelcome(ctx context.Context, chatID int64, id uint64) {
 		if err := b.sendMediaHTML(ctx, chatID, asset, markup); err != nil {
 			b.log.Error("preview welcome media, fallback to caption", "err", err)
 			if row.Caption != "" {
-				_ = b.sendRichMessage(ctx, chatID, row.Caption, markup)
+				_ = b.sendPanelMessage(ctx, chatID, row.Caption, markup)
 			}
 		}
 		return
@@ -1473,7 +1546,7 @@ func (b *Bot) previewWelcome(ctx context.Context, chatID int64, id uint64) {
 	if row.Value == "" {
 		row.Value = "Hi"
 	}
-	if err := b.sendRichMessage(ctx, chatID, row.Value, markup); err != nil {
+	if err := b.sendPanelMessage(ctx, chatID, row.Value, markup); err != nil {
 		b.log.Error("preview welcome", "err", err)
 	}
 }
@@ -1543,7 +1616,7 @@ func (b *Bot) sendButtonEditor(chatID int64) {
 	}
 	markup := inlineMarkup{InlineKeyboard: rows}
 	if isMedia {
-		if err := b.sendRichMessage(context.Background(), chatID, content, markup); err != nil {
+		if err := b.sendPanelMessage(context.Background(), chatID, content, markup); err != nil {
 			b.log.Error("render editor", "page", prefix, "err", err)
 		}
 		b.mu.Lock()
@@ -1553,7 +1626,7 @@ func (b *Bot) sendButtonEditor(chatID int64) {
 	}
 	if err := b.editRichMessage(context.Background(), chatID, messageID, content, markup); err != nil {
 		b.log.Error("render editor", "page", prefix, "message", messageID, "err", err)
-		if sendErr := b.sendRichMessage(context.Background(), chatID, content, markup); sendErr != nil {
+		if sendErr := b.sendPanelMessage(context.Background(), chatID, content, markup); sendErr != nil {
 			b.log.Error("render editor fallback", "page", prefix, "err", sendErr)
 		}
 	}
@@ -1598,9 +1671,14 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		_, _ = b.api.Request(tgbotapi.NewCallbackWithAlert(query.ID, "按钮状态异常,请重新使用"))
 		return
 	}
+	if strings.HasPrefix(query.Data, "vunlock:") {
+		b.releaseVerification(ctx, query)
+		return
+	}
 	chatID := query.Message.Chat.ID
 	b.mu.Lock()
 	b.msgID = query.Message.MessageID
+	b.panels[query.Message.Chat.ID] = query.Message.MessageID
 	b.chatID = chatID
 	b.expire = time.Now().Add(ownerButtonTTL)
 	b.mu.Unlock()
@@ -1612,6 +1690,10 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		}
 	}
 	action := strings.Join(parts[:min(2, len(parts))], ":")
+	if strings.HasPrefix(action, "verify:") {
+		b.handleVerifyCallback(ctx, query, action)
+		return
+	}
 	b.mu.Lock()
 	keyboardEditing := b.keyboard
 	b.mu.Unlock()
@@ -1639,6 +1721,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		}
 		b.mu.Lock()
 		b.msgID = query.Message.MessageID
+		b.panels[query.Message.Chat.ID] = query.Message.MessageID
 		b.chatID = chatID
 		b.mu.Unlock()
 		_, _ = b.api.Request(tgbotapi.NewCallback(query.ID, "已发送预览"))
@@ -1679,6 +1762,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.page = "keyboard"
 		b.media = false
 		b.msgID = query.Message.MessageID
+		b.panels[query.Message.Chat.ID] = query.Message.MessageID
 		b.chatID = chatID
 		b.mu.Unlock()
 		b.sendWelcomeEditor(chatID, "<b>底部键盘配置</b>")
@@ -1776,6 +1860,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 		b.previewEditor(ctx, chatID)
 		b.mu.Lock()
 		b.msgID = query.Message.MessageID
+		b.panels[query.Message.Chat.ID] = query.Message.MessageID
 		b.chatID = chatID
 		b.mu.Unlock()
 	case "welcome:body":
@@ -1824,9 +1909,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 							b.welcomeID = id
 							b.draft = row.Value
 							b.rows = rows
-							if len(rows) == 0 {
-								b.rows = [][]editButton{{{Text: "按钮"}}}
-							}
+							b.row, b.col = 0, 0
 							b.mu.Unlock()
 							b.sendWelcomeEditor(chatID, row.Value)
 							break
@@ -2044,7 +2127,12 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			return
 		}
 		row, err := strconv.Atoi(parts[2])
-		if err != nil || row < 0 || row >= len(b.rows) || len(b.rows) <= 1 || (b.keyboard && row == 0) {
+		if err != nil || row < 0 || row >= len(b.rows) {
+			b.mu.Unlock()
+			_, _ = b.api.Request(tgbotapi.NewCallbackWithAlert(query.ID, "按钮行不存在，请重新打开配置"))
+			return
+		}
+		if b.keyboard && (len(b.rows) <= 1 || row == 0) {
 			b.mu.Unlock()
 			_, _ = b.api.Request(tgbotapi.NewCallbackWithAlert(query.ID, "至少保留一行，联系客服所在行不可删除"))
 			return
@@ -2054,7 +2142,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			b.row--
 		}
 		if b.row >= len(b.rows) {
-			b.row = len(b.rows) - 1
+			b.row = max(0, len(b.rows)-1)
 		}
 		b.col = 0
 		draft := b.draft
@@ -2085,13 +2173,13 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			return
 		}
 		b.rows[row] = b.rows[row][:len(b.rows[row])-1]
-		if len(b.rows[row]) == 0 && len(b.rows) > 1 && !(b.keyboard && row == 0) {
+		if len(b.rows[row]) == 0 && (!b.keyboard || (len(b.rows) > 1 && row != 0)) {
 			b.rows = append(b.rows[:row], b.rows[row+1:]...)
 			if b.row > row {
 				b.row--
 			} else if b.row == row {
 				if b.row >= len(b.rows) {
-					b.row = len(b.rows) - 1
+					b.row = max(0, len(b.rows)-1)
 				}
 				b.col = 0
 			}
@@ -2115,6 +2203,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			b.keyboard = true
 			b.media = false
 			b.msgID = query.Message.MessageID
+			b.panels[query.Message.Chat.ID] = query.Message.MessageID
 		}
 		if len(b.rows) >= 5 {
 			b.mu.Unlock()
@@ -2134,6 +2223,7 @@ func (b *Bot) handleCallback(ctx context.Context, query *tgbotapi.CallbackQuery)
 			b.page = "keyboard"
 			b.media = false
 			b.msgID = query.Message.MessageID
+			b.panels[query.Message.Chat.ID] = query.Message.MessageID
 		}
 		if len(parts) >= 4 {
 			if r, err := strconv.Atoi(parts[2]); err == nil {
@@ -2242,7 +2332,7 @@ func (b *Bot) editRichMessage(ctx context.Context, chatID int64, messageID int, 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("edit rich message: %w", err)
+		return fmt.Errorf("edit rich message: %w", telegramRequestError(err))
 	}
 	defer resp.Body.Close()
 	var result struct {
@@ -2263,6 +2353,7 @@ func (b *Bot) editRichMessage(ctx context.Context, chatID int64, messageID int, 
 	}
 	b.mu.Lock()
 	b.msgID = result.Result.MessageID
+	b.panels[chatID] = result.Result.MessageID
 	b.chatID = chatID
 	b.expire = time.Now().Add(ownerButtonTTL)
 	b.mu.Unlock()
@@ -2290,7 +2381,7 @@ func (b *Bot) editRichTable(ctx context.Context, chatID int64, messageID int, co
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return telegramRequestError(err)
 	}
 	defer resp.Body.Close()
 	var result struct {
@@ -2307,6 +2398,24 @@ func (b *Bot) editRichTable(ctx context.Context, chatID int64, messageID int, co
 }
 
 func (b *Bot) sendRichMessage(ctx context.Context, chatID int64, content string, markup interface{}) error {
+	_, err := b.sendRichMessageID(ctx, chatID, content, markup)
+	return err
+}
+
+func (b *Bot) sendPanelMessage(ctx context.Context, chatID int64, content string, markup interface{}) error {
+	id, err := b.sendRichMessageID(ctx, chatID, content, markup)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.msgID, b.chatID = id, chatID
+	b.panels[chatID] = id
+	b.expire = time.Now().Add(ownerButtonTTL)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *Bot) sendRichMessageID(ctx context.Context, chatID int64, content string, markup interface{}) (int, error) {
 	markup = normalizeMarkup(markup)
 	if strings.Contains(content, "<table") {
 		return b.sendRichTable(ctx, chatID, content, markup)
@@ -2321,42 +2430,44 @@ func (b *Bot) sendRichMessage(ctx context.Context, chatID int64, content string,
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("encode rich message: %w", err)
+		return 0, fmt.Errorf("encode rich message: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiURL+"/sendMessage", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create rich message request: %w", err)
+		return 0, fmt.Errorf("create rich message request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send rich message: %w", err)
+		return 0, fmt.Errorf("send rich message: %w", telegramRequestError(err))
 	}
 	defer resp.Body.Close()
 
 	var result struct {
-		OK          bool   `json:"ok"`
+		OK         bool `json:"ok"`
+		Code       int  `json:"error_code"`
+		Parameters struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
 		Description string `json:"description"`
 		Result      struct {
 			MessageID int `json:"message_id"`
 		} `json:"result"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return fmt.Errorf("decode rich message response: %w", err)
+		return 0, fmt.Errorf("decode rich message response: %w", err)
 	}
 	if !result.OK {
-		return fmt.Errorf("telegram rich message: %s", result.Description)
+		return 0, &telegramAPIError{Code: result.Code, Description: result.Description, RetryAfter: result.Parameters.RetryAfter}
 	}
-	b.mu.Lock()
-	b.msgID = result.Result.MessageID
-	b.chatID = chatID
-	b.expire = time.Now().Add(ownerButtonTTL)
-	b.mu.Unlock()
-	return nil
+	if result.Result.MessageID <= 0 {
+		return 0, fmt.Errorf("Telegram response has no message ID")
+	}
+	return result.Result.MessageID, nil
 }
 
-func (b *Bot) sendRichTable(ctx context.Context, chatID int64, content string, markup interface{}) error {
+func (b *Bot) sendRichTable(ctx context.Context, chatID int64, content string, markup interface{}) (int, error) {
 	payload := struct {
 		ChatID      int64 `json:"chat_id"`
 		RichMessage struct {
@@ -2367,36 +2478,39 @@ func (b *Bot) sendRichTable(ctx context.Context, chatID int64, content string, m
 	payload.RichMessage.HTML = content
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiURL+"/sendRichMessage", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return 0, telegramRequestError(err)
 	}
 	defer resp.Body.Close()
 	var result struct {
-		OK          bool   `json:"ok"`
+		OK         bool `json:"ok"`
+		Code       int  `json:"error_code"`
+		Parameters struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
 		Description string `json:"description"`
 		Result      struct {
 			MessageID int `json:"message_id"`
 		} `json:"result"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return err
+		return 0, err
 	}
 	if !result.OK {
-		return fmt.Errorf("send rich message: %s", result.Description)
+		return 0, &telegramAPIError{Code: result.Code, Description: result.Description, RetryAfter: result.Parameters.RetryAfter}
 	}
-	b.mu.Lock()
-	b.msgID = result.Result.MessageID
-	b.chatID = chatID
-	b.mu.Unlock()
-	return nil
+	if result.Result.MessageID <= 0 {
+		return 0, fmt.Errorf("Telegram response has no message ID")
+	}
+	return result.Result.MessageID, nil
 }
 
 func normalizeMarkup(markup interface{}) interface{} {
@@ -2427,6 +2541,6 @@ func (b *Bot) allowed(msg *tgbotapi.Message) bool {
 
 func (b *Bot) send(chatID int64, text string) {
 	if _, err := b.api.Send(tgbotapi.NewMessage(chatID, text)); err != nil {
-		b.log.Error("send message", "err", err, "chat", chatID)
+		b.log.Error("send message", "err", telegramRequestError(err), "chat", chatID)
 	}
 }

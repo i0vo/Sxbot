@@ -2,53 +2,34 @@ package bot
 
 import (
 	"fmt"
-	"html"
-	"regexp"
+
 	"strings"
 
 	"github.com/i0vo/Sxbot/internal/store"
 )
 
-var customEmojiTagPattern = regexp.MustCompile(`(?i)</?tg-emoji[^>]*>`)
-
-func stripSummaryTags(value string) string {
+func welcomeSummary(value string) string {
+	// 外层统一使用折叠引用，避免嵌套引用；正文及其他格式原样保留。
 	return htmlTagPattern.ReplaceAllStringFunc(value, func(tag string) string {
 		match := tagNamePattern.FindStringSubmatch(tag)
-		if len(match) == 2 && allowedHTMLTags[strings.ToLower(match[1])] {
+		if len(match) == 2 && strings.EqualFold(match[1], "blockquote") {
 			return ""
 		}
 		return tag
 	})
 }
-
-func welcomeSummary(value string) string {
-	value = html.UnescapeString(value)
-	if strings.Contains(strings.ToLower(value), "<blockquote expandable>") {
-		return sanitizeHTML(value)
-	}
-	const closeMarker = "SXBOT_EMOJI_CLOSE_MARKER"
-	value = strings.ReplaceAll(value, "</tg-emoji>", closeMarker)
-	locations := customEmojiTagPattern.FindAllStringIndex(value, -1)
-	var out strings.Builder
-	from := 0
-	for _, location := range locations {
-		plain := stripSummaryTags(value[from:location[0]])
-		out.WriteString(html.EscapeString(plain))
-		out.WriteString(sanitizeHTML(value[location[0]:location[1]]))
-		from = location[1]
-	}
-	plain := stripSummaryTags(value[from:])
-	out.WriteString(html.EscapeString(plain))
-	result := strings.ReplaceAll(strings.Join(strings.Fields(out.String()), " "), closeMarker, "</tg-emoji>")
-	return short(result, 72)
-}
-
 func welcomeListPanel(rows []store.Welcome, expires int64) (string, inlineMarkup) {
 	var out strings.Builder
 	fmt.Fprintf(&out, "<b>欢迎消息</b>\n/start 自动发送 · 共 %d 条\n", len(rows))
 	keyboard := [][]inlineButton{{customButton("新建欢迎消息", "5773677501825945508", "primary", fmt.Sprintf("welcome:create:%d", expires))}}
 	if len(rows) == 0 {
 		out.WriteString("\n还没有欢迎消息，点击下方按钮创建。\n")
+	}
+	maxWeight := 0
+	for _, row := range rows {
+		if row.Enabled && row.Weight > maxWeight {
+			maxWeight = row.Weight
+		}
 	}
 	for _, row := range rows {
 		state, toggle := "停用", "启用"
@@ -62,7 +43,10 @@ func welcomeListPanel(rows []store.Welcome, expires int64) (string, inlineMarkup
 		if strings.TrimSpace(value) == "" {
 			value = "媒体消息（无说明文字）"
 		}
-		fmt.Fprintf(&out, "\n<b>#%d</b> · %s · 权重 %d\n<blockquote>%s</blockquote>\n", row.ID, state, row.Weight, welcomeSummary(value))
+		fmt.Fprintf(&out, "\n<b>#%d</b> · %s · 权重 %d\n", row.ID, state, row.Weight)
+		if row.Enabled && row.Weight == maxWeight {
+			fmt.Fprintf(&out, "<blockquote expandable>%s</blockquote>\n", welcomeSummary(value))
+		}
 		keyboard = append(keyboard, []inlineButton{
 			customButton(fmt.Sprintf("编辑 #%d", row.ID), "6037286673010660132", "primary", fmt.Sprintf("welcome:open:%d:%d", row.ID, expires)),
 			customButton(fmt.Sprintf("预览 #%d", row.ID), "5884351885556585857", "", fmt.Sprintf("welcome:preview:%d:%d", row.ID, expires)),
@@ -70,7 +54,7 @@ func welcomeListPanel(rows []store.Welcome, expires int64) (string, inlineMarkup
 			customButton(fmt.Sprintf("#%d 权重 %d→%d", row.ID, row.Weight, row.Weight%5+1), "5776424837786374634", "", fmt.Sprintf("welcome:weight:%d:%d", row.ID, expires)),
 		})
 	}
-	out.WriteString("\n<blockquote expandable>发送规则：启用消息按权重选择，同权重随机。</blockquote>")
+	out.WriteString("\n发送规则：发送已启用且权重最高的消息，同权重随机。")
 	keyboard = append(keyboard, []inlineButton{customButton("返回配置", "5766902139376898645", "", fmt.Sprintf("welcome:panel:%d", expires))})
 	return out.String(), inlineMarkup{InlineKeyboard: keyboard}
 }
@@ -83,7 +67,7 @@ func welcomeEditorPanel(id uint64, draft string, rows [][]editButton, expires in
 	if id != 0 {
 		title = fmt.Sprintf("编辑欢迎消息 #%d", id)
 	}
-	content := fmt.Sprintf("<b>%s</b>\n\n<blockquote>%s</blockquote>\n\n编辑内容和按钮，完成后保存。", title, welcomeSummary(draft))
+	content := fmt.Sprintf("<b>%s</b>\n\n<blockquote expandable>%s</blockquote>\n\n编辑内容和按钮，完成后保存。", title, welcomeSummary(draft))
 	keyboard := [][]inlineButton{{
 		customButton("编辑内容", "6037286673010660132", "primary", fmt.Sprintf("welcome:body:%d", expires)),
 		customButton("预览消息", "5884351885556585857", "", fmt.Sprintf("welcome:draft:%d", expires)),

@@ -25,6 +25,7 @@ type incomingUpdate struct {
 	UpdateID      int64                   `json:"update_id"`
 	Message       *incomingMessage        `json:"message,omitempty"`
 	CallbackQuery *tgbotapi.CallbackQuery `json:"callback_query,omitempty"`
+	PollAnswer    *pollAnswer             `json:"poll_answer,omitempty"`
 }
 
 type incomingMessage struct {

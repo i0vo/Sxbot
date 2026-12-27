@@ -83,10 +83,14 @@ type Session struct {
 }
 
 type ProcessedUpdate struct {
-	ID        int64      `gorm:"primaryKey"`
-	Done      bool       `gorm:"not null;default:false"`
-	CreatedAt *time.Time `gorm:"autoCreateTime;index"`
-	ClaimedAt *time.Time `gorm:"index"`
+	PollID     string `gorm:"index"`
+	PollUID    int64
+	Payload    string `gorm:"type:text;not null;default:''"`
+	ReceivedAt *time.Time
+	ID         int64      `gorm:"primaryKey"`
+	Done       bool       `gorm:"not null;default:false"`
+	CreatedAt  *time.Time `gorm:"autoCreateTime;index"`
+	ClaimedAt  *time.Time `gorm:"index"`
 }
 
 type Admin struct {
@@ -153,7 +157,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
-	if err := db.WithContext(ctx).AutoMigrate(&User{}, &Setting{}, &Welcome{}, &Session{}, &ProcessedUpdate{}, &Admin{}); err != nil {
+	if err := db.WithContext(ctx).AutoMigrate(&User{}, &Setting{}, &Welcome{}, &Session{}, &ProcessedUpdate{}, &Admin{}, &Verification{}, &VerificationJob{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
@@ -240,11 +244,27 @@ func (s *Store) SessionByThread(ctx context.Context, threadID int, chatID int64)
 }
 
 func (s *Store) SaveSession(ctx context.Context, row Session) error {
-	return s.db.WithContext(ctx).Save(&row).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&row).Error; err != nil {
+			return err
+		}
+		if !row.Active {
+			return nil
+		}
+		return tx.Model(&Verification{}).Where("uid = ? AND state = ?", row.UID, "passed").Update("state", "idle").Error
+	})
 }
 
 func (s *Store) SetSessionActive(ctx context.Context, uid int64, active bool) error {
-	return s.db.WithContext(ctx).Model(&Session{}).Where("uid = ?", uid).Updates(map[string]interface{}{"active": active, "last_at": time.Now()}).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Session{}).Where("uid = ?", uid).Updates(map[string]interface{}{"active": active, "last_at": time.Now()}).Error; err != nil {
+			return err
+		}
+		if !active {
+			return nil
+		}
+		return tx.Model(&Verification{}).Where("uid = ? AND state = ?", uid, "passed").Update("state", "idle").Error
+	})
 }
 
 func (s *Store) TouchSession(ctx context.Context, uid int64) error {
@@ -290,11 +310,11 @@ func (s *Store) BeginUpdate(ctx context.Context, id int64) (bool, error) {
 }
 
 func (s *Store) CompleteUpdate(ctx context.Context, id int64) error {
-	return s.db.WithContext(ctx).Model(&ProcessedUpdate{}).Where("id = ?", id).Updates(map[string]interface{}{"done": true, "claimed_at": nil}).Error
+	return s.db.WithContext(ctx).Model(&ProcessedUpdate{}).Where("id = ?", id).Updates(map[string]interface{}{"done": true, "claimed_at": nil, "payload": ""}).Error
 }
 
 func (s *Store) CleanupUpdates(ctx context.Context, before time.Time) error {
-	return s.db.WithContext(ctx).Where("created_at IS NULL OR created_at < ?", before).Delete(&ProcessedUpdate{}).Error
+	return s.db.WithContext(ctx).Where("done = ? AND (created_at IS NULL OR created_at < ?)", true, before).Delete(&ProcessedUpdate{}).Error
 }
 
 func (s *Store) SetUserStatus(ctx context.Context, uid int64, status UserStatus) error {

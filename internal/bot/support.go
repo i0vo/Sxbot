@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +35,13 @@ func (b *Bot) expireSession(ctx context.Context, s store.Session) {
 
 func (b *Bot) forwardUserMessage(ctx context.Context, msg *tgbotapi.Message, entities []richEntity) bool {
 	if msg == nil || msg.From == nil || msg.Chat == nil || msg.From.ID == b.ownerID {
+		return false
+	}
+	if err := b.ensureVerification(ctx, msg); err != nil {
+		if !errors.Is(err, errVerifyRequired) {
+			b.logFailure("verify_before_forward", err, "user", msg.From.ID)
+			b.send(msg.Chat.ID, "暂时无法接入客服，请稍后重试。")
+		}
 		return false
 	}
 	b.sessionMu.Lock()
@@ -102,6 +111,10 @@ func (b *Bot) startSupport(ctx context.Context, query *tgbotapi.CallbackQuery) {
 	}
 	msg := &tgbotapi.Message{From: query.From, Chat: query.Message.Chat}
 	if err := b.startSupportMessage(ctx, msg); err != nil {
+		if errors.Is(err, errVerifyRequired) {
+			_, _ = b.api.Request(tgbotapi.NewCallback(query.ID, "请先完成验证"))
+			return
+		}
 		b.logFailure("support_start", err, "user", query.From.ID, "chat", query.Message.Chat.ID)
 		_, _ = b.api.Request(tgbotapi.NewCallbackWithAlert(query.ID, "客服暂时无法接入,请稍后重试"))
 		return
@@ -118,6 +131,9 @@ func (b *Bot) startSupportMessage(ctx context.Context, msg *tgbotapi.Message) er
 		return fmt.Errorf("user banned")
 	} else if err != nil {
 		b.logFailure("support_status_lookup", err, "user", msg.From.ID)
+		return err
+	}
+	if err := b.ensureVerification(ctx, msg); err != nil {
 		return err
 	}
 	b.sessionMu.Lock()
@@ -361,8 +377,26 @@ func (b *Bot) callAPI(ctx context.Context, method string, payload map[string]int
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return telegramRequestError(err)
 	}
 	defer resp.Body.Close()
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
 }
+
+func telegramRequestError(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		inner := telegramRequestError(requestErr.Err)
+		text := strings.ReplaceAll(err.Error(), requestErr.Error(), "telegram request: "+inner.Error())
+		return &telegramSafeError{cause: err, text: text}
+	}
+	return err
+}
+
+type telegramSafeError struct {
+	cause error
+	text  string
+}
+
+func (e *telegramSafeError) Error() string { return e.text }
+func (e *telegramSafeError) Unwrap() error { return e.cause }
