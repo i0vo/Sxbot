@@ -51,6 +51,15 @@ type Verification struct {
 
 func (Verification) TableName() string { return "vfy" }
 
+func migrateVerificationGeneration(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	if !db.Migrator().HasTable(&Verification{}) || !db.Migrator().HasColumn(&Verification{}, "Generation") {
+		return nil
+	}
+	// 默认值不会回填旧记录，先补空值再添加非空约束。
+	return db.Model(&Verification{}).Where("generation IS NULL").UpdateColumn("generation", "").Error
+}
+
 func (s *Store) VerifyConfig(ctx context.Context) (VerifyConfig, error) {
 	c := VerifyConfig{Mode: "off", Probability: 20, Failure: "temporary", Timeout: 300}
 	var row Setting

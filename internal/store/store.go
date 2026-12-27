@@ -157,6 +157,10 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
+	if err := migrateVerificationGeneration(ctx, db); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("backfill verification generation: %w", err)
+	}
 	if err := db.WithContext(ctx).AutoMigrate(&User{}, &Setting{}, &Welcome{}, &Session{}, &ProcessedUpdate{}, &Admin{}, &Verification{}, &VerificationJob{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
